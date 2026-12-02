@@ -1,0 +1,73 @@
+name: Release deployment
+on:
+  release:
+    types: [published]
+permissions:
+  contents: read
+concurrency:
+  group: production-release
+  cancel-in-progress: false
+jobs:
+  deploy:
+    if: github.event.release.prerelease == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.5'
+      - run: make check
+      - name: Verify release source
+        run: |
+          test "$(git rev-parse origin/main)" = "$GITHUB_SHA" || {
+            echo 'Publish a release for the current main commit.' >&2
+            exit 1
+          }
+      - name: Build image for manual promotion
+        if: vars.AUTO_DEPLOY != 'true'
+        run: |
+          set -euo pipefail
+          image="svaha-api:git-$GITHUB_SHA"
+          git archive "$GITHUB_SHA" | docker build --platform linux/amd64 --tag "$image" -
+          docker save "$image" | gzip -1 > release.tar.gz
+      - uses: actions/upload-artifact@v4
+        if: vars.AUTO_DEPLOY != 'true'
+        with:
+          name: svaha-api-release
+          path: release.tar.gz
+          retention-days: 7
+      - name: Build and deploy changed component
+        if: vars.AUTO_DEPLOY == 'true'
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_KEY: ${{ secrets.DEPLOY_KEY }}
+          DEPLOY_KNOWN_HOST: ${{ secrets.DEPLOY_KNOWN_HOST }}
+        run: |
+          set -euo pipefail
+          : "${DEPLOY_HOST:?Configure the production DEPLOY_HOST secret}"
+          : "${DEPLOY_KEY:?Configure the production DEPLOY_KEY secret}"
+          : "${DEPLOY_KNOWN_HOST:?Configure the production DEPLOY_KNOWN_HOST secret}"
+          umask 077
+          staging=$(mktemp -d)
+          trap 'rm -rf "$staging"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" > "$staging/key"
+          printf '%s\n' "$DEPLOY_KNOWN_HOST" > "$staging/known_hosts"
+          unset DEPLOY_KEY DEPLOY_KNOWN_HOST
+          remote=(ssh -i "$staging/key" -o BatchMode=yes -o IdentitiesOnly=yes
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$staging/known_hosts"
+            -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3
+            "svaha-release@$DEPLOY_HOST")
+          fingerprint=$(git ls-tree -r "$GITHUB_SHA" -- Dockerfile .dockerignore cmd internal go.mod go.sum | git hash-object --stdin)
+          case "$("${remote[@]}" "check $fingerprint")" in
+            unchanged) echo "The api release inputs are already deployed."; exit ;;
+            changed) ;;
+            *) echo 'Unexpected response from deployment host' >&2; exit 1 ;;
+          esac
+          image="svaha-api:git-$GITHUB_SHA"
+          git archive "$GITHUB_SHA" | docker build --platform linux/amd64 --tag "$image" -
+          docker save "$image" | gzip -1 | "${remote[@]}" "deploy $fingerprint $GITHUB_SHA"
